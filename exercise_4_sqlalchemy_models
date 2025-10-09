@@ -1,0 +1,551 @@
+"""
+Exercise 4: SQLAlchemy Models
+Students will create comprehensive SQLAlchemy models with relationships.
+"""
+
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, ForeignKey, DECIMAL, Boolean, Date, Text, CheckConstraint
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, relationship, Session
+from sqlalchemy.sql import func
+from datetime import datetime, date
+from typing import Optional, List
+import os
+
+# Database configuration
+DATABASE_URL = "postgresql://academy_user:secure_password@localhost/academy_db"
+
+# Create engine
+engine = create_engine(DATABASE_URL, echo=True)  # echo=True shows generated SQL
+
+# Create session factory
+SessionLocal = sessionmaker(bind=engine)
+
+# Base class for models
+Base = declarative_base()
+
+class Category(Base):
+    """Product category model."""
+    __tablename__ = "categories"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False, unique=True)
+    description = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    
+    # Relationships
+    products = relationship("Product", back_populates="category", lazy="dynamic")
+    
+    def __repr__(self):
+        return f"<Category(id={self.id}, name='{self.name}')>"
+    
+    @property
+    def product_count(self):
+        """Get count of products in this category."""
+        return self.products.count()
+
+class Product(Base):
+    """Product model with rich validation and relationships."""
+    __tablename__ = "products"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False, index=True)
+    description = Column(Text)
+    price = Column(DECIMAL(10, 2), nullable=False)
+    category_id = Column(Integer, ForeignKey("categories.id"), nullable=False, index=True)
+    stock_quantity = Column(Integer, default=0)
+    is_active = Column(Boolean, default=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    # Constraints
+    __table_args__ = (
+        CheckConstraint('price >= 0', name='check_price_positive'),
+        CheckConstraint('stock_quantity >= 0', name='check_stock_positive'),
+    )
+    
+    # Relationships
+    category = relationship("Category", back_populates="products")
+    order_items = relationship("OrderItem", back_populates="product", lazy="dynamic")
+    
+    def __repr__(self):
+        return f"<Product(id={self.id}, name='{self.name}', price={self.price})>"
+    
+    @property
+    def is_in_stock(self):
+        """Check if product is in stock."""
+        return self.stock_quantity > 0 and self.is_active
+    
+    def reduce_stock(self, quantity: int) -> bool:
+        """Reduce stock quantity if sufficient stock exists."""
+        if self.stock_quantity >= quantity:
+            self.stock_quantity -= quantity
+            return True
+        return False
+
+class User(Base):
+    """User model with comprehensive profile information."""
+    __tablename__ = "users"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), nullable=False, unique=True, index=True)
+    first_name = Column(String(100), nullable=False)
+    last_name = Column(String(100), nullable=False)
+    phone = Column(String(20))
+    date_of_birth = Column(Date)
+    is_active = Column(Boolean, default=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    # Relationships
+    addresses = relationship("Address", back_populates="user", cascade="all, delete-orphan")
+    orders = relationship("Order", back_populates="user", lazy="dynamic")
+    
+    def __repr__(self):
+        return f"<User(id={self.id}, email='{self.email}', name='{self.full_name}')>"
+    
+    @property
+    def full_name(self):
+        """Get user's full name."""
+        return f"{self.first_name} {self.last_name}"
+    
+    @property
+    def age(self):
+        """Calculate user's age from date of birth."""
+        if self.date_of_birth:
+            today = date.today()
+            return today.year - self.date_of_birth.year - (
+                (today.month, today.day) < (self.date_of_birth.month, self.date_of_birth.day)
+            )
+        return None
+    
+    def get_default_shipping_address(self):
+        """Get user's default shipping address."""
+        return next(
+            (addr for addr in self.addresses 
+             if addr.address_type == 'shipping' and addr.is_default),
+            None
+        )
+    
+    def get_total_spent(self, db: Session) -> float:
+        """Calculate total amount spent by user."""
+        total = db.query(func.sum(Order.total_amount)).filter(
+            Order.user_id == self.id,
+            Order.status.in_(['confirmed', 'shipped', 'delivered'])
+        ).scalar()
+        return float(total or 0)
+
+class Address(Base):
+    """Address model for shipping and billing."""
+    __tablename__ = "addresses"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    street_address = Column(String(255), nullable=False)
+    city = Column(String(100), nullable=False)
+    state = Column(String(100))
+    postal_code = Column(String(20))
+    country = Column(String(100), nullable=False, default="USA")
+    address_type = Column(String(20), default="shipping")  # shipping, billing
+    is_default = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    
+    # Constraints
+    __table_args__ = (
+        CheckConstraint("address_type IN ('shipping', 'billing')", name='check_address_type'),
+    )
+    
+    # Relationships
+    user = relationship("User", back_populates="addresses")
+    shipping_orders = relationship("Order", foreign_keys="Order.shipping_address_id", back_populates="shipping_address")
+    billing_orders = relationship("Order", foreign_keys="Order.billing_address_id", back_populates="billing_address")
+    
+    def __repr__(self):
+        return f"<Address(id={self.id}, user_id={self.user_id}, type='{self.address_type}')>"
+    
+    @property
+    def formatted_address(self):
+        """Get formatted address string."""
+        parts = [
+            self.street_address,
+            f"{self.city}, {self.state} {self.postal_code}" if self.state else f"{self.city} {self.postal_code}",
+            self.country
+        ]
+        return "\n".join(filter(None, parts))
+
+class Order(Base):
+    """Order model with comprehensive order management."""
+    __tablename__ = "orders"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    status = Column(String(20), default="pending", index=True)
+    order_date = Column(DateTime, default=datetime.utcnow, index=True)
+    ship_date = Column(DateTime)
+    total_amount = Column(DECIMAL(10, 2), nullable=False)
+    tax_amount = Column(DECIMAL(10, 2), default=0)
+    shipping_amount = Column(DECIMAL(10, 2), default=0)
+    shipping_address_id = Column(Integer, ForeignKey("addresses.id"))
+    billing_address_id = Column(Integer, ForeignKey("addresses.id"))
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    # Constraints
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'confirmed', 'shipped', 'delivered', 'cancelled')", name='check_order_status'),
+        CheckConstraint('total_amount >= 0', name='check_total_positive'),
+        CheckConstraint('tax_amount >= 0', name='check_tax_positive'),
+        CheckConstraint('shipping_amount >= 0', name='check_shipping_positive'),
+    )
+    
+    # Relationships
+    user = relationship("User", back_populates="orders")
+    items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
+    shipping_address = relationship("Address", foreign_keys=[shipping_address_id])
+    billing_address = relationship("Address", foreign_keys=[billing_address_id])
+    
+    def __repr__(self):
+        return f"<Order(id={self.id}, user_id={self.user_id}, status='{self.status}', total=${self.total_amount})>"
+    
+    @property
+    def item_count(self):
+        """Get total number of items in order."""
+        return sum(item.quantity for item in self.items)
+    
+    @property
+    def subtotal(self):
+        """Calculate subtotal (excluding tax and shipping)."""
+        return self.total_amount - self.tax_amount - self.shipping_amount
+    
+    def can_be_cancelled(self):
+        """Check if order can be cancelled."""
+        return self.status in ['pending', 'confirmed']
+    
+    def calculate_total(self):
+        """Calculate order total from items, tax, and shipping."""
+        subtotal = sum(float(item.total_price) for item in self.items)
+        return subtotal + float(self.tax_amount) + float(self.shipping_amount)
+
+class OrderItem(Base):
+    """Order item model representing products within an order."""
+    __tablename__ = "order_items"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False, index=True)
+    quantity = Column(Integer, nullable=False)
+    unit_price = Column(DECIMAL(10, 2), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    
+    # Constraints
+    __table_args__ = (
+        CheckConstraint('quantity > 0', name='check_quantity_positive'),
+        CheckConstraint('unit_price >= 0', name='check_unit_price_positive'),
+    )
+    
+    # Relationships
+    order = relationship("Order", back_populates="items")
+    product = relationship("Product", back_populates="order_items")
+    
+    def __repr__(self):
+        return f"<OrderItem(id={self.id}, order_id={self.order_id}, product_id={self.product_id}, qty={self.quantity})>"
+    
+    @property
+    def total_price(self):
+        """Calculate total price for this order item."""
+        return self.quantity * self.unit_price
+
+# Repository Pattern Implementation
+
+class BaseRepository:
+    """Base repository with common CRUD operations."""
+    
+    def __init__(self, db: Session, model_class):
+        self.db = db
+        self.model_class = model_class
+    
+    def create(self, **kwargs):
+        """Create a new record."""
+        instance = self.model_class(**kwargs)
+        self.db.add(instance)
+        self.db.commit()
+        self.db.refresh(instance)
+        return instance
+    
+    def get_by_id(self, id: int):
+        """Get record by ID."""
+        return self.db.query(self.model_class).filter(self.model_class.id == id).first()
+    
+    def get_all(self, skip: int = 0, limit: int = 100):
+        """Get all records with pagination."""
+        return self.db.query(self.model_class).offset(skip).limit(limit).all()
+    
+    def update(self, id: int, **kwargs):
+        """Update record by ID."""
+        instance = self.get_by_id(id)
+        if instance:
+            for key, value in kwargs.items():
+                setattr(instance, key, value)
+            self.db.commit()
+            self.db.refresh(instance)
+        return instance
+    
+    def delete(self, id: int) -> bool:
+        """Delete record by ID."""
+        instance = self.get_by_id(id)
+        if instance:
+            self.db.delete(instance)
+            self.db.commit()
+            return True
+        return False
+
+class UserRepository(BaseRepository):
+    """User-specific repository operations."""
+    
+    def __init__(self, db: Session):
+        super().__init__(db, User)
+    
+    def get_by_email(self, email: str) -> Optional[User]:
+        """Get user by email address."""
+        return self.db.query(User).filter(User.email == email).first()
+    
+    def get_active_users(self):
+        """Get all active users."""
+        return self.db.query(User).filter(User.is_active == True).all()
+    
+    def search_users(self, search_term: str):
+        """Search users by name or email."""
+        search = f"%{search_term}%"
+        return self.db.query(User).filter(
+            User.first_name.ilike(search) |
+            User.last_name.ilike(search) |
+            User.email.ilike(search)
+        ).all()
+
+class ProductRepository(BaseRepository):
+    """Product-specific repository operations."""
+    
+    def __init__(self, db: Session):
+        super().__init__(db, Product)
+    
+    def get_by_category(self, category_id: int):
+        """Get products by category."""
+        return self.db.query(Product).filter(
+            Product.category_id == category_id,
+            Product.is_active == True
+        ).all()
+    
+    def get_in_stock(self):
+        """Get products that are in stock."""
+        return self.db.query(Product).filter(
+            Product.stock_quantity > 0,
+            Product.is_active == True
+        ).all()
+    
+    def search_products(self, search_term: str):
+        """Search products by name or description."""
+        search = f"%{search_term}%"
+        return self.db.query(Product).filter(
+            Product.is_active == True
+        ).filter(
+            Product.name.ilike(search) |
+            Product.description.ilike(search)
+        ).all()
+    
+    def get_by_price_range(self, min_price: float, max_price: float):
+        """Get products within price range."""
+        return self.db.query(Product).filter(
+            Product.price >= min_price,
+            Product.price <= max_price,
+            Product.is_active == True
+        ).all()
+
+class OrderRepository(BaseRepository):
+    """Order-specific repository operations."""
+    
+    def __init__(self, db: Session):
+        super().__init__(db, Order)
+    
+    def get_by_user(self, user_id: int):
+        """Get orders for a specific user."""
+        return self.db.query(Order).filter(Order.user_id == user_id).order_by(Order.order_date.desc()).all()
+    
+    def get_by_status(self, status: str):
+        """Get orders by status."""
+        return self.db.query(Order).filter(Order.status == status).all()
+    
+    def get_orders_in_date_range(self, start_date: datetime, end_date: datetime):
+        """Get orders within date range."""
+        return self.db.query(Order).filter(
+            Order.order_date >= start_date,
+            Order.order_date <= end_date
+        ).order_by(Order.order_date.desc()).all()
+    
+    def get_monthly_sales(self, year: int, month: int):
+        """Get total sales for a specific month."""
+        return self.db.query(func.sum(Order.total_amount)).filter(
+            func.extract('year', Order.order_date) == year,
+            func.extract('month', Order.order_date) == month,
+            Order.status.in_(['confirmed', 'shipped', 'delivered'])
+        ).scalar() or 0
+
+# Service Layer
+
+class ECommerceService:
+    """High-level service for e-commerce operations."""
+    
+    def __init__(self, db: Session):
+        self.db = db
+        self.user_repo = UserRepository(db)
+        self.product_repo = ProductRepository(db)
+        self.order_repo = OrderRepository(db)
+    
+    def create_user_with_address(self, user_data: dict, address_data: dict) -> User:
+        """Create user with initial address."""
+        user = self.user_repo.create(**user_data)
+        
+        address_data['user_id'] = user.id
+        address_data['is_default'] = True
+        address = Address(**address_data)
+        self.db.add(address)
+        self.db.commit()
+        
+        return user
+    
+    def place_order(self, user_id: int, items: List[dict], shipping_address_id: int, 
+                   billing_address_id: int = None) -> Order:
+        """Place a new order with items."""
+        # Validate user exists
+        user = self.user_repo.get_by_id(user_id)
+        if not user:
+            raise ValueError("User not found")
+        
+        # Calculate order total
+        subtotal = 0
+        order_items = []
+        
+        for item_data in items:
+            product = self.product_repo.get_by_id(item_data['product_id'])
+            if not product:
+                raise ValueError(f"Product {item_data['product_id']} not found")
+            
+            if not product.is_in_stock:
+                raise ValueError(f"Product {product.name} is out of stock")
+            
+            if product.stock_quantity < item_data['quantity']:
+                raise ValueError(f"Insufficient stock for {product.name}")
+            
+            item_total = product.price * item_data['quantity']
+            subtotal += item_total
+            
+            order_items.append({
+                'product_id': product.id,
+                'quantity': item_data['quantity'],
+                'unit_price': product.price
+            })
+        
+        # Calculate tax and shipping (simplified)
+        tax_amount = subtotal * 0.08  # 8% tax
+        shipping_amount = 10.00 if subtotal < 100 else 0  # Free shipping over $100
+        total_amount = subtotal + tax_amount + shipping_amount
+        
+        # Create order
+        order = self.order_repo.create(
+            user_id=user_id,
+            total_amount=total_amount,
+            tax_amount=tax_amount,
+            shipping_amount=shipping_amount,
+            shipping_address_id=shipping_address_id,
+            billing_address_id=billing_address_id or shipping_address_id,
+            status='pending'
+        )
+        
+        # Create order items and reduce stock
+        for item_data in order_items:
+            OrderItem(order_id=order.id, **item_data)
+            product = self.product_repo.get_by_id(item_data['product_id'])
+            product.reduce_stock(item_data['quantity'])
+        
+        self.db.commit()
+        return order
+    
+    def get_customer_analytics(self, user_id: int) -> dict:
+        """Get analytics for a specific customer."""
+        user = self.user_repo.get_by_id(user_id)
+        if not user:
+            return {}
+        
+        orders = self.order_repo.get_by_user(user_id)
+        total_spent = user.get_total_spent(self.db)
+        
+        return {
+            'user_id': user_id,
+            'full_name': user.full_name,
+            'email': user.email,
+            'total_orders': len(orders),
+            'total_spent': float(total_spent),
+            'average_order_value': float(total_spent / len(orders)) if orders else 0,
+            'first_order_date': min(order.order_date for order in orders) if orders else None,
+            'last_order_date': max(order.order_date for order in orders) if orders else None,
+        }
+
+def create_tables():
+    """Create all tables."""
+    Base.metadata.create_all(bind=engine)
+    print("✅ All tables created successfully")
+
+def get_db():
+    """Database session dependency."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# Example usage and testing
+def main():
+    """Demonstrate SQLAlchemy models usage."""
+    # Create tables
+    create_tables()
+    
+    # Create session
+    db = SessionLocal()
+    
+    try:
+        # Initialize service
+        service = ECommerceService(db)
+        
+        # Example: Create user with address
+        user_data = {
+            'email': 'john.doe@example.com',
+            'first_name': 'John',
+            'last_name': 'Doe',
+            'phone': '+1-555-0123',
+            'date_of_birth': date(1990, 5, 15)
+        }
+        
+        address_data = {
+            'street_address': '123 Main St',
+            'city': 'Anytown',
+            'state': 'CA',
+            'postal_code': '12345',
+            'country': 'USA',
+            'address_type': 'shipping'
+        }
+        
+        user = service.create_user_with_address(user_data, address_data)
+        print(f"✅ Created user: {user}")
+        
+        # Example: Get customer analytics
+        analytics = service.get_customer_analytics(user.id)
+        print(f"✅ Customer analytics: {analytics}")
+        
+        print("🎉 SQLAlchemy models demonstration complete!")
+        
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
+if __name__ == "__main__":
+    main()
